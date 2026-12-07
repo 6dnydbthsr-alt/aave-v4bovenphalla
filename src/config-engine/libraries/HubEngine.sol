@@ -19,13 +19,22 @@ library HubEngine {
   /// KEEP_CURRENT sentinel. All fields must be explicitly set when the strategy changes.
   error InvalidIrDataWithNewStrategy();
 
+  /// @dev Thrown when a tokenization config is partially set. Either all fields are unset (no
+  /// TokenizationSpoke) or `name`, `symbol` and `proxyAdminOwner` must all be provided.
+  error InvalidTokenizationSpokeConfig();
+
+  /// @dev Thrown when an asset listing field carries a KEEP_CURRENT sentinel. A listing has no
+  /// current value to keep, so a sentinel there is always a drafting mistake.
+  error KeepCurrentNotAllowed();
+
   /// @notice Lists new assets on Hubs via the HubConfigurator.
-  /// @dev When `tokenization.name` & `tokenization.symbol` are defined, also deploys a TokenizationSpoke (impl + proxy) via
+  /// @dev When tokenization data is set, also deploys a TokenizationSpoke (impl + proxy) via
   /// CREATE2 and registers it on the Hub for the listed asset.
   /// @param listings The asset listings to execute.
   function executeHubAssetListings(IAaveV4ConfigEngine.AssetListing[] calldata listings) external {
     uint256 length = listings.length;
     for (uint256 i; i < length; ++i) {
+      require(!_hasKeepCurrent(listings[i]), KeepCurrentNotAllowed());
       bytes memory irData = abi.encode(listings[i].irData);
       listings[i].hubConfigurator.addAsset(
         listings[i].hub,
@@ -215,23 +224,45 @@ library HubEngine {
     }
   }
 
+  /// @dev Returns true if any asset listing field carries the KEEP_CURRENT sentinel of its width.
+  function _hasKeepCurrent(
+    IAaveV4ConfigEngine.AssetListing calldata listing
+  ) private pure returns (bool) {
+    return
+      listing.feeReceiver == EngineFlags.KEEP_CURRENT_ADDRESS ||
+      listing.irStrategy == EngineFlags.KEEP_CURRENT_ADDRESS ||
+      listing.liquidityFee == EngineFlags.KEEP_CURRENT ||
+      listing.irData.optimalUsageRatio == EngineFlags.KEEP_CURRENT_UINT16 ||
+      listing.irData.baseDrawnRate == EngineFlags.KEEP_CURRENT_UINT32 ||
+      listing.irData.rateGrowthBeforeOptimal == EngineFlags.KEEP_CURRENT_UINT32 ||
+      listing.irData.rateGrowthAfterOptimal == EngineFlags.KEEP_CURRENT_UINT32 ||
+      listing.tokenization.proxyAdminOwner == EngineFlags.KEEP_CURRENT_ADDRESS;
+  }
+
   /// @dev Deploys a TokenizationSpoke (impl + proxy) via CREATE2 and registers it on the Hub.
+  /// Skipped only when the tokenization config is fully unset; a partially set config reverts
+  /// instead of being silently ignored.
   function _deployAndRegisterTokenizationSpoke(
     IAaveV4ConfigEngine.AssetListing calldata listing
   ) private {
-    // if not name and/or symbol given, we assume there is no intention to deploy a TokenizationSpoke, so we skip deployment and registration
-    if (
-      bytes(listing.tokenization.name).length == 0 || bytes(listing.tokenization.symbol).length == 0
-    ) {
+    IAaveV4ConfigEngine.TokenizationSpokeConfig calldata tokenization = listing.tokenization;
+
+    bool hasName = bytes(tokenization.name).length > 0;
+    bool hasSymbol = bytes(tokenization.symbol).length > 0;
+    bool hasProxyAdminOwner = tokenization.proxyAdminOwner != address(0);
+
+    if (!hasName && !hasSymbol && !hasProxyAdminOwner && tokenization.addCap == 0) {
       return;
     }
+    require(hasName && hasSymbol && hasProxyAdminOwner, InvalidTokenizationSpokeConfig());
 
-    address proxy = TokenizationSpokeDeployer.deploy(
-      listing.hub,
-      listing.underlying,
-      listing.tokenization.name,
-      listing.tokenization.symbol
-    );
+    address proxy = TokenizationSpokeDeployer.deploy({
+      hub: listing.hub,
+      underlying: listing.underlying,
+      name: tokenization.name,
+      symbol: tokenization.symbol,
+      proxyAdminOwner: tokenization.proxyAdminOwner
+    });
 
     uint256 assetId = IHubBase(listing.hub).getAssetId(listing.underlying);
 
@@ -240,7 +271,7 @@ library HubEngine {
       proxy,
       assetId,
       IHub.SpokeConfig({
-        addCap: listing.tokenization.addCap.toUint40(),
+        addCap: tokenization.addCap.toUint40(),
         drawCap: 0,
         riskPremiumThreshold: 0,
         active: true,

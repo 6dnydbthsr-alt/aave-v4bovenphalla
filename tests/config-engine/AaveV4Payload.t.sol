@@ -10,7 +10,7 @@ contract AaveV4PayloadTest is BaseConfigEngineTest {
 
   function setUp() public override {
     super.setUp();
-    payload = new AaveV4PayloadWrapper(IAaveV4ConfigEngine(address(engine)));
+    payload = new AaveV4PayloadWrapper(IAaveV4ConfigEngine(address(engineImplementation)));
 
     // Grant same roles to payload (since delegatecall makes msg.sender = payload)
     vm.startPrank(ADMIN);
@@ -183,7 +183,7 @@ contract AaveV4PayloadTest is BaseConfigEngineTest {
   }
 
   function test_configEngine_immutable() public view {
-    assertEq(address(payload.CONFIG_ENGINE()), address(engine));
+    assertEq(address(payload.CONFIG_ENGINE()), address(engineImplementation));
   }
 
   function test_execute_hubAssetListings() public {
@@ -599,7 +599,7 @@ contract AaveV4PayloadTest is BaseConfigEngineTest {
     payload.setHubAssetHalts(halts);
     payload.execute();
 
-    payload = new AaveV4PayloadWrapper(IAaveV4ConfigEngine(address(engine)));
+    payload = new AaveV4PayloadWrapper(IAaveV4ConfigEngine(address(engineImplementation)));
     vm.prank(ADMIN);
     accessManager.grantRole(Roles.HUB_CONFIGURATOR_DOMAIN_ADMIN_ROLE, address(payload), 0);
 
@@ -845,7 +845,7 @@ contract AaveV4PayloadTest is BaseConfigEngineTest {
     (bool isMember, ) = accessManager.hasRole(Roles.HUB_CONFIGURATOR_ROLE, ACCOUNT);
     assertTrue(isMember);
 
-    payload = new AaveV4PayloadWrapper(IAaveV4ConfigEngine(address(engine)));
+    payload = new AaveV4PayloadWrapper(IAaveV4ConfigEngine(address(engineImplementation)));
     vm.startPrank(ADMIN);
     accessManager.grantRole(Roles.HUB_CONFIGURATOR_DOMAIN_ADMIN_ROLE, address(payload), 0);
     accessManager.grantRole(Roles.SPOKE_CONFIGURATOR_DOMAIN_ADMIN_ROLE, address(payload), 0);
@@ -876,7 +876,8 @@ contract AaveV4PayloadTest is BaseConfigEngineTest {
       admin: Roles.HUB_CONFIGURATOR_ROLE,
       guardian: Roles.HUB_DEFICIT_ELIMINATOR_ROLE,
       grantDelay: 3600,
-      label: 'FEE_UPDATER'
+      label: 'FEE_UPDATER',
+      labelUpdate: false
     });
     payload.setAccessManagerRoleUpdates(updates);
 
@@ -1021,16 +1022,100 @@ contract AaveV4PayloadTest is BaseConfigEngineTest {
     });
     payload.setPositionManagerRoleRenouncements(renouncements);
 
+    vm.expectEmit(address(spoke1()));
+    emit ISpoke.SetUserPositionManager(USER, address(freshPm), false);
     payload.execute();
 
+    // the position manager is still active on the Spoke, so isPositionManager being false
+    // proves the approval itself was cleared
+    assertTrue(spoke1().isPositionManagerActive(address(freshPm)));
     assertFalse(spoke1().isPositionManager(USER, address(freshPm)));
+  }
+
+  function test_execute_positionManagerDeregistrationWithRenouncement() public {
+    PositionManagerBaseWrapper freshPm = new PositionManagerBaseWrapper(address(payload));
+    IAaveV4ConfigEngine.SpokeRegistration[]
+      memory regs = new IAaveV4ConfigEngine.SpokeRegistration[](1);
+    regs[0] = IAaveV4ConfigEngine.SpokeRegistration({
+      positionManager: address(freshPm),
+      spoke: address(spoke1()),
+      registered: true
+    });
+    payload.setPositionManagerSpokeRegistrations(regs);
+
+    IAaveV4ConfigEngine.PositionManagerUpdate[]
+      memory pmUpdates = new IAaveV4ConfigEngine.PositionManagerUpdate[](1);
+    pmUpdates[0] = IAaveV4ConfigEngine.PositionManagerUpdate({
+      spokeConfigurator: spokeConfigurator,
+      spoke: address(spoke1()),
+      positionManager: address(freshPm),
+      active: true
+    });
+    payload.setSpokePositionManagerUpdates(pmUpdates);
+    payload.execute();
+
+    vm.prank(USER);
+    spoke1().setUserPositionManager(address(freshPm), true);
+    assertTrue(spoke1().isPositionManager(USER, address(freshPm)));
+
+    // single payload winding down the position manager: renounce USER's role and deregister the Spoke
+    regs[0].registered = false;
+    payload.setPositionManagerSpokeRegistrations(regs);
+    payload.setSpokePositionManagerUpdates(new IAaveV4ConfigEngine.PositionManagerUpdate[](0));
+
+    IAaveV4ConfigEngine.PositionManagerRoleRenouncement[]
+      memory renouncements = new IAaveV4ConfigEngine.PositionManagerRoleRenouncement[](1);
+    renouncements[0] = IAaveV4ConfigEngine.PositionManagerRoleRenouncement({
+      positionManager: address(freshPm),
+      spoke: address(spoke1()),
+      user: USER
+    });
+    payload.setPositionManagerRoleRenouncements(renouncements);
+
+    vm.expectEmit(address(spoke1()));
+    emit ISpoke.SetUserPositionManager(USER, address(freshPm), false);
+    payload.execute();
+
+    // the position manager is still active on the Spoke, so isPositionManager being false
+    // proves the approval itself was cleared
+    assertTrue(spoke1().isPositionManagerActive(address(freshPm)));
+    assertFalse(spoke1().isPositionManager(USER, address(freshPm)));
+    assertFalse(freshPm.isSpokeRegistered(address(spoke1())));
+  }
+
+  function test_execute_positionManagerRegistrationWithRenouncement_reverts() public {
+    PositionManagerBaseWrapper freshPm = new PositionManagerBaseWrapper(address(payload));
+
+    // single payload bundling the Spoke registration and the role renouncement.
+    // renouncements run before registrations, so the renounce executes while the
+    // Spoke is not yet registered and reverts.
+    IAaveV4ConfigEngine.SpokeRegistration[]
+      memory regs = new IAaveV4ConfigEngine.SpokeRegistration[](1);
+    regs[0] = IAaveV4ConfigEngine.SpokeRegistration({
+      positionManager: address(freshPm),
+      spoke: address(spoke1()),
+      registered: true
+    });
+    payload.setPositionManagerSpokeRegistrations(regs);
+
+    IAaveV4ConfigEngine.PositionManagerRoleRenouncement[]
+      memory renouncements = new IAaveV4ConfigEngine.PositionManagerRoleRenouncement[](1);
+    renouncements[0] = IAaveV4ConfigEngine.PositionManagerRoleRenouncement({
+      positionManager: address(freshPm),
+      spoke: address(spoke1()),
+      user: USER
+    });
+    payload.setPositionManagerRoleRenouncements(renouncements);
+
+    vm.expectRevert(IPositionManagerBase.SpokeNotRegistered.selector);
+    payload.execute();
   }
 
   // --- Unauthorized execute tests ---
 
   function test_execute_reverts_hubAction_withoutHubConfiguratorRole() public {
     AaveV4PayloadWrapper freshPayload = new AaveV4PayloadWrapper(
-      IAaveV4ConfigEngine(address(engine))
+      IAaveV4ConfigEngine(address(engineImplementation))
     );
 
     vm.startPrank(ADMIN);
@@ -1057,7 +1142,7 @@ contract AaveV4PayloadTest is BaseConfigEngineTest {
 
   function test_execute_reverts_spokeAction_withoutSpokeConfiguratorRole() public {
     AaveV4PayloadWrapper freshPayload = new AaveV4PayloadWrapper(
-      IAaveV4ConfigEngine(address(engine))
+      IAaveV4ConfigEngine(address(engineImplementation))
     );
 
     vm.startPrank(ADMIN);
@@ -1082,7 +1167,7 @@ contract AaveV4PayloadTest is BaseConfigEngineTest {
 
   function test_execute_reverts_accessManagerAction_withoutDefaultAdminRole() public {
     AaveV4PayloadWrapper freshPayload = new AaveV4PayloadWrapper(
-      IAaveV4ConfigEngine(address(engine))
+      IAaveV4ConfigEngine(address(engineImplementation))
     );
 
     vm.startPrank(ADMIN);
@@ -1113,7 +1198,7 @@ contract AaveV4PayloadTest is BaseConfigEngineTest {
 
   function test_execute_reverts_positionManagerAction_withoutOwnership() public {
     AaveV4PayloadWrapper freshPayload = new AaveV4PayloadWrapper(
-      IAaveV4ConfigEngine(address(engine))
+      IAaveV4ConfigEngine(address(engineImplementation))
     );
 
     vm.startPrank(ADMIN);
